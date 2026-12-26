@@ -1,0 +1,63 @@
+name: Publicar APK
+on:
+  push:
+    branches: ['envios/*']
+permissions:
+  contents: write
+concurrency:
+  group: publicar-android
+  cancel-in-progress: false
+jobs:
+  publicar:
+    if: github.actor == github.repository_owner && github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Validar y publicar en GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="repos/$GH_REPO"
+          [[ "$GITHUB_REF_NAME" =~ ^envios/([1-9][0-9]{4,8})-([a-f0-9]{64})$ ]]
+          code="${BASH_REMATCH[1]}"
+          digest="${BASH_REMATCH[2]}"
+          apk="PIRATES_WORLD_EVO_$code.apk"
+          tag="v$code"
+          main=$(gh api "$api/git/ref/heads/main" --jq .object.sha)
+          test "$(gh api "$api/git/commits/$GITHUB_SHA" --jq '.parents[0].sha')" = "$main"
+          tree=$(gh api "$api/git/commits/$GITHUB_SHA" --jq .tree.sha)
+          gh api "$api/git/trees/$tree" --jq '.tree[]|select(.path|test("^parte[0-9]{3}$"))|[.path,.sha]|@tsv' | sort > parts
+          test -s parts
+          while read -r part sha; do
+            gh api "$api/git/blobs/$sha" --jq .content | base64 -d >> "$apk"
+          done < parts
+          echo "$digest  $apk" | sha256sum --check
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          "$tools/apksigner" verify --print-certs "$apk" > cert
+          grep -Fx 'Signer #1 certificate SHA-256 digest: d196867d80e21b8b83552b311b174859086039acbf5eb6bb1c391bbae909da0c' cert
+          "$tools/aapt" dump badging "$apk" > info
+          grep -F "package: name='com.piratesworld.evo3d.v085' versionCode='$code' " info
+          version=$(sed -n "1s/.*versionName='\([^']*\)'.*/\1/p" info)
+          [[ "$version" =~ ^[0-9.]+$ ]]
+          jq -n --argjson version_code "$code" --arg version_name "$version" --arg apk "$apk" --arg sha256 "$digest" --argjson size_bytes "$(stat -c %s "$apk")" '{version_code:$version_code,version_name:$version_name,apk:$apk,sha256:$sha256,size_bytes:$size_bytes}' > latest.json
+          gh api "$api/releases?per_page=100" > releases
+          jq -e --argjson n "$code" 'all(.[]|select(.draft==false); (.tag_name|ltrimstr("v")|tonumber)<$n)' releases
+          id=$(jq -r --arg t "$tag" '.[]|select(.tag_name==$t and .draft)|.id' releases)
+          if [[ -z "$id" ]]; then
+            gh release create "$tag" --draft --target "$main" --title "PIRATES WORLD EVO $version" --notes "Android · $code · SHA-256: $digest"
+            id=$(gh api "$api/releases?per_page=100" | jq -r --arg t "$tag" '.[]|select(.tag_name==$t and .draft)|.id')
+          fi
+          gh release upload "$tag" "$apk" latest.json --clobber
+          gh api "$api/releases/$id/assets" > assets.json
+          for file in "$apk" latest.json; do
+            hash=$(sha256sum "$file" | cut -d' ' -f1)
+            jq -e --arg f "$file" --arg h "sha256:$hash" 'any(.[]; .name==$f and .state=="uploaded" and .digest==$h)' assets.json
+          done
+          gh release edit "$tag" --draft=false --latest
+          test "$(gh api "$api/releases/latest" --jq .tag_name)" = "$tag"
+          if [[ "$(gh api "$api/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)" == "$GITHUB_SHA" ]]; then
+            gh api -X DELETE "$api/git/refs/heads/$GITHUB_REF_NAME"
+          fi
